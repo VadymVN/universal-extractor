@@ -244,9 +244,12 @@ def run(args: argparse.Namespace) -> int:
         else:
             _status("Warning: could not detect browser for cookies", stdout_mode)
 
-    # Build registry and router
+    # Build registry and router. The config MUST reach register_all: it is the
+    # only way --whisper-model / --language / UNIEXTRACT_WHISPER_MODEL get to the
+    # VideoExtractor. Without it every local video ran on the "small" default
+    # regardless of the flag (observed 2026-07-10 and 2026-09-19).
     registry = ExtractorRegistry()
-    register_all(registry)
+    register_all(registry, config)
     router = InputRouter(registry)
 
     writer = None
