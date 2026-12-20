@@ -329,3 +329,356 @@ class TestExtractPlaylistRateLimit:
         assert len(results) == 2
         assert results[0].text == "ok"
         assert "RateLimitError" in results[1].error
+
+
+class TestTier3FasterWhisper:
+    """Tier 3 downloads the raw audio stream (no ffmpeg) and transcribes it with
+    faster-whisper through the shared VideoExtractor model loader."""
+
+    URL = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+
+    def _make_ext(self, **kwargs):
+        ext = YouTubeExtractor(languages=["en"], **kwargs)
+        ext._has_impersonation = False  # keep opts free of real yt_dlp imports
+        ext._last_tier_errors = {}  # extract() initializes this; init manually
+        return ext
+
+    @staticmethod
+    def _fake_yt_dlp(
+        captured: list, ext: str | None = "webm", raise_exc: Exception | None = None
+    ):
+        """yt_dlp stand-in whose download writes audio.<ext> into the outtmpl dir
+        (or raises `raise_exc`)."""
+
+        class FakeYDL:
+            def __init__(self, opts):
+                self.opts = opts
+                captured.append(opts)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def download(self, urls):
+                if raise_exc is not None:
+                    raise raise_exc
+                if ext is not None:
+                    path = self.opts["outtmpl"].replace("%(ext)s", ext)
+                    with open(path, "wb") as f:
+                        f.write(b"fake audio")
+
+        module = MagicMock()
+        module.YoutubeDL = FakeYDL
+        return module
+
+    @staticmethod
+    def _model_returning(*texts):
+        segments = []
+        for t in texts:
+            seg = MagicMock()
+            seg.text = t
+            segments.append(seg)
+        model = MagicMock()
+        model.transcribe.return_value = (iter(segments), MagicMock(language="en"))
+        return model
+
+    def test_success_uses_faster_whisper_without_ffmpeg(self):
+        ext = self._make_ext(whisper_model="small")
+        captured: list = []
+        model = self._model_returning(" All right, so here we are", " in front of the elephants.")
+
+        with patch.dict(sys.modules, {
+            "faster_whisper": MagicMock(),
+            "yt_dlp": self._fake_yt_dlp(captured),
+        }), patch(
+            "universal_extractor.extractors.youtube._load_model", return_value=model
+        ) as load:
+            text = ext._tier3_whisper(self.URL)
+
+        assert text == "All right, so here we are in front of the elephants."
+        load.assert_called_once_with("small")
+        # Raw best audio stream, no ffmpeg postprocessor
+        opts = captured[0]
+        assert opts["format"] == "bestaudio/best"
+        assert "postprocessors" not in opts
+        assert opts["outtmpl"].endswith("audio.%(ext)s")
+        # The downloaded file is handed to faster-whisper as is
+        audio_arg = model.transcribe.call_args.args[0]
+        assert audio_arg.endswith("audio.webm")
+        assert 3 not in ext._last_tier_errors
+
+    def test_disabled_skips_tier(self):
+        ext = self._make_ext(enable_whisper=False)
+        with patch("universal_extractor.extractors.youtube._load_model") as load:
+            assert ext._tier3_whisper(self.URL) is None
+        load.assert_not_called()
+        assert ext._last_tier_errors[3] == "whisper disabled"
+
+    def test_faster_whisper_missing_records_import_error(self):
+        ext = self._make_ext()
+        # None in sys.modules makes `import faster_whisper` raise ImportError
+        with patch.dict(sys.modules, {"faster_whisper": None, "yt_dlp": MagicMock()}):
+            assert ext._tier3_whisper(self.URL) is None
+        assert ext._last_tier_errors[3].startswith("import failed")
+        assert "faster_whisper" in ext._last_tier_errors[3]
+
+    def test_model_load_failure_is_recorded(self):
+        ext = self._make_ext()
+        with patch.dict(sys.modules, {
+            "faster_whisper": MagicMock(),
+            "yt_dlp": self._fake_yt_dlp([]),
+        }), patch(
+            "universal_extractor.extractors.youtube._load_model",
+            side_effect=RuntimeError("model not found"),
+        ):
+            assert ext._tier3_whisper(self.URL) is None
+        assert ext._last_tier_errors[3] == "RuntimeError: model not found"
+
+    def test_no_audio_file_is_recorded(self):
+        ext = self._make_ext()
+        with patch.dict(sys.modules, {
+            "faster_whisper": MagicMock(),
+            "yt_dlp": self._fake_yt_dlp([], ext=None),
+        }), patch("universal_extractor.extractors.youtube._load_model") as load:
+            assert ext._tier3_whisper(self.URL) is None
+        load.assert_not_called()
+        assert ext._last_tier_errors[3] == "audio download produced no file"
+
+    def test_empty_transcript_is_recorded(self):
+        ext = self._make_ext()
+        with patch.dict(sys.modules, {
+            "faster_whisper": MagicMock(),
+            "yt_dlp": self._fake_yt_dlp([]),
+        }), patch(
+            "universal_extractor.extractors.youtube._load_model",
+            return_value=self._model_returning("   "),
+        ):
+            assert ext._tier3_whisper(self.URL) is None
+        assert ext._last_tier_errors[3] == "whisper returned empty text"
+
+    def test_model_load_429_is_not_a_youtube_block(self):
+        """A Hugging Face 429 while loading the model must not abort as RateLimitError."""
+        ext = self._make_ext()
+        with patch.dict(sys.modules, {
+            "faster_whisper": MagicMock(),
+            "yt_dlp": self._fake_yt_dlp([]),
+        }), patch(
+            "universal_extractor.extractors.youtube._load_model",
+            side_effect=RuntimeError("HTTP Error 429 Too Many Requests for url: "
+                                     "https://huggingface.co/api/models/x"),
+        ):
+            assert ext._tier3_whisper(self.URL) is None
+        assert ext._last_tier_errors[3].startswith("RuntimeError: HTTP Error 429")
+
+    def test_transcription_error_while_iterating_segments_is_recorded(self):
+        ext = self._make_ext()
+
+        def failing_segments():
+            raise RuntimeError("429 Too Many Requests")
+            yield  # pragma: no cover — makes this a generator
+
+        model = MagicMock()
+        model.transcribe.return_value = (failing_segments(), MagicMock())
+        with patch.dict(sys.modules, {
+            "faster_whisper": MagicMock(),
+            "yt_dlp": self._fake_yt_dlp([]),
+        }), patch(
+            "universal_extractor.extractors.youtube._load_model", return_value=model
+        ):
+            assert ext._tier3_whisper(self.URL) is None
+        assert ext._last_tier_errors[3] == "RuntimeError: 429 Too Many Requests"
+
+    def test_download_rate_limit_still_raises(self):
+        ext = self._make_ext()
+
+        class DownloadError(Exception):
+            pass
+
+        with patch.dict(sys.modules, {
+            "faster_whisper": MagicMock(),
+            "yt_dlp": self._fake_yt_dlp(
+                [], raise_exc=DownloadError("ERROR: HTTP Error 429: Too Many Requests")
+            ),
+        }), patch("universal_extractor.extractors.youtube._load_model") as load:
+            with pytest.raises(RateLimitError, match="Tier 3"):
+                ext._tier3_whisper(self.URL)
+        load.assert_not_called()
+        assert ext._last_tier_errors[3] == "DownloadError (HTTP 429)"
+
+    def test_download_other_error_is_recorded(self):
+        ext = self._make_ext()
+        with patch.dict(sys.modules, {
+            "faster_whisper": MagicMock(),
+            "yt_dlp": self._fake_yt_dlp([], raise_exc=ValueError("format not available")),
+        }):
+            assert ext._tier3_whisper(self.URL) is None
+        assert ext._last_tier_errors[3] == "ValueError: format not available"
+
+    def test_broken_native_dependency_import_is_recorded(self):
+        """An installed but broken native lib raises OSError at import."""
+        import builtins
+
+        real_import = builtins.__import__
+
+        def fake_import(name, *args, **kwargs):
+            if name == "faster_whisper":
+                raise OSError("dlopen(libctranslate2.dylib): image not found")
+            return real_import(name, *args, **kwargs)
+
+        ext = self._make_ext()
+        with patch.dict(sys.modules, {"yt_dlp": MagicMock()}), \
+             patch("builtins.__import__", side_effect=fake_import):
+            assert ext._tier3_whisper(self.URL) is None
+        assert ext._last_tier_errors[3].startswith("import failed: OSError")
+        assert "libctranslate2" in ext._last_tier_errors[3]
+
+    def test_language_hint_reaches_transcribe(self):
+        ext = self._make_ext(whisper_language="de")
+        model = self._model_returning(" Hallo")
+        with patch.dict(sys.modules, {
+            "faster_whisper": MagicMock(),
+            "yt_dlp": self._fake_yt_dlp([]),
+        }), patch(
+            "universal_extractor.extractors.youtube._load_model", return_value=model
+        ):
+            assert ext._tier3_whisper(self.URL) == "Hallo"
+        assert model.transcribe.call_args.kwargs["language"] == "de"
+
+
+class TestYouTubeExtractorFromConfig:
+    """The registered (single-video) YouTube extractor is built from the Config."""
+
+    URL = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+
+    @staticmethod
+    def _registry(config=None):
+        from universal_extractor.core.registry import ExtractorRegistry
+        from universal_extractor.extractors import register_all
+
+        registry = ExtractorRegistry()
+        register_all(registry, config)
+        return registry
+
+    def test_config_reaches_registered_extractor(self):
+        from universal_extractor.config import Config
+
+        config = Config(
+            whisper_model="medium",
+            whisper_language="de",
+            enable_whisper=False,
+            youtube_languages=["de", "uk"],
+            cookies_from_browser="firefox",
+            proxy_url="http://user:pass@proxy-host:8080",
+        )
+        yt = self._registry(config).get(self.URL)
+
+        assert isinstance(yt, YouTubeExtractor)
+        assert yt.whisper_model == "medium"
+        assert yt.whisper_language == "de"
+        assert yt.enable_whisper is False
+        assert yt.languages == ["de", "uk"]
+        assert yt.cookies_from_browser == "firefox"
+        assert yt.proxy_url == "http://user:pass@proxy-host:8080"
+
+    def test_no_config_keeps_defaults(self, monkeypatch):
+        from universal_extractor.config import Config
+
+        monkeypatch.delenv("UNIEXTRACT_PROXY_URL", raising=False)
+        yt = self._registry().get(self.URL)
+
+        assert isinstance(yt, YouTubeExtractor)
+        assert yt.whisper_model == Config().whisper_model == "small"
+        assert yt.whisper_language is None
+        assert yt.enable_whisper is True
+        assert yt.languages == ["en", "ru"]
+        assert yt.cookies_from_browser is None
+        assert yt.proxy_url is None
+
+    def test_router_playlist_uses_registered_extractor(self):
+        from universal_extractor.config import Config
+        from universal_extractor.core.router import InputRouter
+
+        registry = self._registry(Config(whisper_model="medium", enable_whisper=False))
+        router = InputRouter(registry)
+        playlist = "https://www.youtube.com/playlist?list=PLxxxxxxx"
+        registered = registry.get(playlist)
+
+        with patch.object(registered, "extract_playlist", return_value=("PL", [])) as ep:
+            assert router.extract_playlist(playlist) == ("PL", [])
+        ep.assert_called_once_with(playlist, skip_urls=None)
+
+
+class TestVideoIdFromUrlForms:
+    @pytest.mark.parametrize("url", [
+        "https://youtu.be/jNQXAC9IVRw",
+        "https://youtu.be/jNQXAC9IVRw?si=abcDEF123",
+        "http://youtu.be/jNQXAC9IVRw",
+        "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+        "https://m.youtube.com/watch?v=jNQXAC9IVRw",
+        "https://music.youtube.com/watch?v=jNQXAC9IVRw",
+    ])
+    def test_video_id_parsed(self, url):
+        assert YouTubeExtractor()._extract_video_id(url) == "jNQXAC9IVRw"
+
+
+class TestRouterPlaylistLookup:
+    """router.is_playlist uses the same registry lookup as extraction."""
+
+    def test_only_youtube_routed_urls_are_playlists(self):
+        from universal_extractor.core.registry import ExtractorRegistry
+        from universal_extractor.core.router import InputRouter
+        from universal_extractor.extractors import register_all
+
+        registry = ExtractorRegistry()
+        register_all(registry)
+        router = InputRouter(registry)
+        assert router.is_playlist("https://www.youtube.com/playlist?list=PLxxxxxxx")
+        assert router.is_playlist("https://youtube.com/playlist?list=PLxxxxxxx")
+        assert not router.is_playlist("https://example.com/playlist?list=PLxxxxxxx")
+        assert not router.is_playlist("https://www.youtube.com/watch?v=jNQXAC9IVRw")
+
+
+class TestShortLinkVideoId:
+    """youtu.be: the id is the first path segment, case kept, query ignored."""
+
+    @pytest.mark.parametrize("url", [
+        "https://youtu.be:443/jNQXAC9IVRw?v=dQw4w9WgXcQ",
+        "HTTPS://YOUTU.BE/jNQXAC9IVRw",
+        "https://youtu.be:443/jNQXAC9IVRw",
+        "https://youtu.be/jNQXAC9IVRw?si=abc",
+        "https://youtu.be./jNQXAC9IVRw",
+    ])
+    def test_path_id(self, url):
+        assert YouTubeExtractor()._extract_video_id(url) == "jNQXAC9IVRw"
+
+    def test_short_link_without_id_raises(self):
+        with pytest.raises(ExtractionError, match="Cannot extract video ID"):
+            YouTubeExtractor()._extract_video_id("https://youtu.be/?v=dQw4w9WgXcQ")
+
+    def test_uppercase_and_port_forms_route_and_parse(self):
+        from universal_extractor.core.registry import ExtractorRegistry
+        from universal_extractor.core.router import InputRouter
+        from universal_extractor.extractors import register_all
+
+        registry = ExtractorRegistry()
+        register_all(registry)
+        router = InputRouter(registry)
+        for url in ("HTTPS://YOUTU.BE/jNQXAC9IVRw", "https://youtu.be:443/jNQXAC9IVRw"):
+            ext = router.resolve_extractor(url)
+            assert isinstance(ext, YouTubeExtractor), url
+            assert ext._extract_video_id(url) == "jNQXAC9IVRw", url
+
+    def test_trailing_dot_playlist_is_playlist(self):
+        from universal_extractor.core.registry import ExtractorRegistry
+        from universal_extractor.core.router import InputRouter
+        from universal_extractor.extractors import register_all
+
+        registry = ExtractorRegistry()
+        register_all(registry)
+        router = InputRouter(registry)
+        assert isinstance(
+            registry.get("https://www.youtube.com./watch?v=jNQXAC9IVRw"), YouTubeExtractor
+        )
+        assert router.is_playlist("https://music.youtube.com./playlist?list=PLxxxxxxx")

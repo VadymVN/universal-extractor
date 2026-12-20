@@ -315,6 +315,7 @@ def run(args: argparse.Namespace) -> int:
             languages=config.youtube_languages,
             enable_whisper=config.enable_whisper,
             whisper_model=config.whisper_model,
+            whisper_language=config.whisper_language,
             cookies_from_browser=config.cookies_from_browser,
             proxy_url=config.proxy_url,
         )
@@ -332,6 +333,7 @@ def run(args: argparse.Namespace) -> int:
                         languages=config.youtube_languages,
                         enable_whisper=config.enable_whisper,
                         whisper_model=config.whisper_model,
+                        whisper_language=config.whisper_language,
                         cookies_from_browser=browser,
                         proxy_url=config.proxy_url,
                     )

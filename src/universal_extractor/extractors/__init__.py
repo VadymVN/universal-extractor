@@ -30,7 +30,17 @@ def register_all(registry: ExtractorRegistry, config: Config | None = None) -> N
 
     try:
         from .youtube import YouTubeExtractor
-        registry.register(YouTubeExtractor())
+        if config is not None:
+            registry.register(YouTubeExtractor(
+                languages=config.youtube_languages,
+                enable_whisper=config.enable_whisper,
+                whisper_model=config.whisper_model,
+                whisper_language=config.whisper_language,
+                cookies_from_browser=config.cookies_from_browser,
+                proxy_url=config.proxy_url,
+            ))
+        else:
+            registry.register(YouTubeExtractor())
     except ImportError:
         logger.debug("YouTubeExtractor unavailable (missing dependencies)")
 

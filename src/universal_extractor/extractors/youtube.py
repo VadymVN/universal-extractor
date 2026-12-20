@@ -8,8 +8,10 @@ import re
 import tempfile
 import time
 from typing import ClassVar
+from urllib.parse import urlparse
 
 from ..core.base import BaseExtractor, ExtractionError, ExtractionResult
+from .video import _load_model
 
 logger = logging.getLogger(__name__)
 
@@ -128,7 +130,7 @@ class YouTubeExtractor(BaseExtractor):
 
     Tier 1: youtube-transcript-api (fast, ~0.5s)
     Tier 2: yt-dlp subtitle download (~1-2s)
-    Tier 3: Whisper local transcription (~30-120s)
+    Tier 3: faster-whisper local transcription (~30-120s)
     """
 
     supported_extensions: ClassVar[set[str]] = set()
@@ -141,18 +143,20 @@ class YouTubeExtractor(BaseExtractor):
         self,
         languages: list[str] | None = None,
         enable_whisper: bool = True,
-        whisper_model: str = "base",
+        whisper_model: str = "small",
         cookies_from_browser: str | None = None,
         proxy_url: str | None = None,
+        whisper_language: str | None = None,
     ):
         self.languages = languages or ["en", "ru"]
         self.enable_whisper = enable_whisper
         self.whisper_model = whisper_model
+        # Tier-3 transcription language hint (None = auto-detect)
+        self.whisper_language = whisper_language
         self.cookies_from_browser = cookies_from_browser
         # Rotating residential proxy (e.g. IPRoyal). Falls back to env so that every
         # construction path (CLI, registry, router) picks it up without extra wiring.
         self.proxy_url = proxy_url or os.environ.get("UNIEXTRACT_PROXY_URL") or None
-        self._whisper_model_cache = None
         self._has_impersonation = self._check_impersonation()
 
     @property
@@ -314,6 +318,19 @@ class YouTubeExtractor(BaseExtractor):
 
     def _extract_video_id(self, url: str) -> str:
         """Extract YouTube video ID from URL."""
+        # Short link: the id is the first path segment (case kept — ids are
+        # case-sensitive); a query such as ?v=<other id> must not override it.
+        try:
+            parsed = urlparse(url)
+            host = (parsed.hostname or "").rstrip(".")
+        except ValueError:
+            parsed, host = None, ""
+        if host == "youtu.be" and parsed is not None:
+            segment = parsed.path.lstrip("/").split("/", 1)[0]
+            if re.fullmatch(r"[a-zA-Z0-9_-]{11}", segment):
+                return segment
+            raise ExtractionError(f"Cannot extract video ID from: {url}", source=url)
+
         patterns = [
             r"(?:v=|/v/|youtu\.be/)([a-zA-Z0-9_-]{11})",
             r"(?:embed/)([a-zA-Z0-9_-]{11})",
@@ -549,44 +566,12 @@ class YouTubeExtractor(BaseExtractor):
 
         return None
 
-    def _load_whisper_model(self):
-        """Load and cache the Whisper model with MPS/CUDA/CPU auto-detection."""
-        if self._whisper_model_cache is not None:
-            return self._whisper_model_cache
-
-        import whisper
-
-        device = "cpu"
-        try:
-            import torch
-
-            if torch.cuda.is_available():
-                device = "cuda"
-            elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-                device = "mps"
-        except ImportError:
-            pass
-
-        logger.info(
-            "Loading Whisper model '%s' on %s...", self.whisper_model, device
-        )
-
-        try:
-            model = whisper.load_model(self.whisper_model, device=device)
-        except Exception:
-            if device != "cpu":
-                logger.warning(
-                    "Failed to load on %s, falling back to CPU", device
-                )
-                model = whisper.load_model(self.whisper_model, device="cpu")
-            else:
-                raise
-
-        self._whisper_model_cache = model
-        return model
-
     def _tier3_whisper(self, url: str) -> str | None:
-        """Tier 3: Download audio and transcribe with Whisper.
+        """Tier 3: Download audio and transcribe with faster-whisper.
+
+        The best audio stream is downloaded as is (no ffmpeg postprocessing) and
+        decoded by faster-whisper through its bundled PyAV, so no system ffmpeg is
+        needed. The model is loaded through the shared loader of VideoExtractor.
 
         Stores real failure cause in self._last_tier_errors[3].
         """
@@ -596,56 +581,67 @@ class YouTubeExtractor(BaseExtractor):
             return None
 
         try:
-            import whisper  # noqa: F401
+            import faster_whisper  # noqa: F401
             import yt_dlp
-        except ImportError as e:
-            logger.debug("whisper/yt-dlp not installed, skipping tier 3")
-            self._last_tier_errors[3] = f"import failed: {e}"
+        except Exception as e:
+            # ImportError when not installed; OSError etc. when a native
+            # dependency is installed but broken.
+            logger.debug("faster-whisper/yt-dlp import failed, skipping tier 3")
+            self._last_tier_errors[3] = f"import failed: {type(e).__name__}: {e}"
             return None
 
         try:
             with tempfile.TemporaryDirectory() as tmp_dir:
-                audio_path = f"{tmp_dir}/audio.mp3"
                 opts = self._ytdlp_base_opts()
                 opts.update({
                     "format": "bestaudio/best",
-                    "outtmpl": audio_path,
-                    "postprocessors": [{
-                        "key": "FFmpegExtractAudio",
-                        "preferredcodec": "mp3",
-                    }],
+                    "outtmpl": f"{tmp_dir}/audio.%(ext)s",
                 })
 
-                with yt_dlp.YoutubeDL(opts) as ydl:
-                    ydl.download([url])
+                # YouTube rate-limit classification applies to the download only:
+                # a 429 from model loading (Hugging Face) is not a YouTube block.
+                try:
+                    with yt_dlp.YoutubeDL(opts) as ydl:
+                        ydl.download([url])
+                except Exception as e:
+                    if _is_rate_limit(e):
+                        self._last_tier_errors[3] = f"{type(e).__name__} (HTTP 429)"
+                        logger.debug("Tier 3 rate-limited: %s", e)
+                        raise RateLimitError(
+                            f"YouTube rate-limited at Tier 3: {type(e).__name__}",
+                            source=url,
+                            cause=e,
+                        ) from e
+                    raise
 
-                # Find the audio file (yt-dlp may add extension)
+                # Find the downloaded audio file (extension depends on the stream)
                 import glob
 
-                audio_files = glob.glob(f"{tmp_dir}/audio*")
+                audio_files = [
+                    f for f in glob.glob(f"{tmp_dir}/audio.*") if not f.endswith(".part")
+                ]
                 if not audio_files:
                     self._last_tier_errors[3] = "audio download produced no file"
                     return None
 
-                logger.info("Tier 3: transcribing with Whisper...")
-                model = self._load_whisper_model()
-                result = model.transcribe(audio_files[0])
-                text = result.get("text", "")
+                logger.info("Tier 3: transcribing with faster-whisper...")
+                model = _load_model(self.whisper_model)
+                segments, _info = model.transcribe(
+                    audio_files[0], language=self.whisper_language, beam_size=5
+                )
+                # segments is a lazy generator — iterating runs the transcription
+                text = "".join(seg.text for seg in segments).strip()
 
                 if text:
-                    logger.info("Tier 3 (Whisper): success")
+                    logger.info("Tier 3 (faster-whisper): success")
                     return text
                 self._last_tier_errors[3] = "whisper returned empty text"
 
+        except RateLimitError:
+            raise
         except Exception as e:
-            if _is_rate_limit(e):
-                self._last_tier_errors[3] = f"{type(e).__name__} (HTTP 429)"
-                logger.debug("Tier 3 rate-limited: %s", e)
-                raise RateLimitError(
-                    f"YouTube rate-limited at Tier 3: {type(e).__name__}",
-                    source=url,
-                    cause=e,
-                ) from e
+            # Download, model loading and transcription (incl. iterating the lazy
+            # segments generator) failures: record and fall through.
             self._last_tier_errors[3] = f"{type(e).__name__}: {str(e)[:120]}"
             logger.debug("Tier 3 failed: %s", e)
 

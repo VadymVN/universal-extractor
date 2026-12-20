@@ -68,3 +68,19 @@ def test_cli_flag_beats_env(monkeypatch, tmp_path):
     )
 
     assert cap["registry"].get("lecture.mp4").model_name == "medium"
+
+
+def test_cli_flags_reach_youtube_extractor(monkeypatch, tmp_path):
+    cap = _run_dry(
+        monkeypatch, tmp_path,
+        ["--whisper-model", "medium", "--no-whisper", "--language", "de"],
+        env={"UNIEXTRACT_YOUTUBE_LANGUAGES": "de,uk"},
+    )
+
+    yt = cap["registry"].get("https://www.youtube.com/watch?v=jNQXAC9IVRw")
+    assert yt is not None
+    assert type(yt).__name__ == "YouTubeExtractor"
+    assert yt.whisper_model == "medium"
+    assert yt.enable_whisper is False
+    assert yt.whisper_language == "de"
+    assert yt.languages == ["de", "uk"]

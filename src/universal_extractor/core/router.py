@@ -53,7 +53,13 @@ class InputRouter:
         """Check if source is a YouTube playlist URL."""
         from ..extractors.youtube import YouTubeExtractor
 
-        return is_url(source) and YouTubeExtractor.is_playlist(source)
+        # Same lookup as extraction: only a URL routed to YouTubeExtractor can be
+        # a YouTube playlist (a web page with '?list=' is not).
+        return (
+            is_url(source)
+            and isinstance(self.registry.get_for_url(source), YouTubeExtractor)
+            and YouTubeExtractor.is_playlist(source)
+        )
 
     def extract(self, source: str) -> ExtractionResult:
         """Extract text from a single source."""
@@ -79,7 +85,11 @@ class InputRouter:
             raise ExtractionError(
                 f"Source is not a YouTube playlist URL: {source}", source=source
             )
-        extractor = YouTubeExtractor()
+        # Use the registered (config-built) YouTube extractor when there is one,
+        # so the caller's Config reaches playlist extraction too.
+        extractor = self.registry.get_for_url(source)
+        if not isinstance(extractor, YouTubeExtractor):
+            extractor = YouTubeExtractor()
         return extractor.extract_playlist(source, skip_urls=skip_urls)
 
     def extract_directory(self, directory: str) -> list[ExtractionResult]:

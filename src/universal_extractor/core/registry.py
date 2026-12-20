@@ -4,11 +4,26 @@ from __future__ import annotations
 
 import logging
 from typing import TYPE_CHECKING
+from urllib.parse import urlparse
 
 if TYPE_CHECKING:
     from .base import BaseExtractor
 
 logger = logging.getLogger(__name__)
+
+
+def _url_host(url: str) -> str:
+    """Host of `url` for domain-pattern matching: lower-case, no port, no trailing
+    DNS-root dot. Returns "" (matches no domain pattern, so the scheme fallback
+    applies) for an unparsable URL or a bracketed IP literal — an IPv6 host or
+    zone id must never match a domain such as 'youtube.com'."""
+    try:
+        host = urlparse(url).hostname or ""
+    except ValueError:  # e.g. "Invalid IPv6 URL" for "https://[::1"
+        return ""
+    if ":" in host:  # IPv6 literal (hostname drops the brackets); names have no ':'
+        return ""
+    return host.lower().rstrip(".")
 
 
 class ExtractorRegistry:
@@ -53,21 +68,31 @@ class ExtractorRegistry:
     def get_for_url(self, url: str) -> BaseExtractor | None:
         """Find an extractor for the given URL by pattern matching.
 
-        Longer (more specific) patterns are checked first so that e.g.
-        'youtube.com' wins over 'https://' for YouTube URLs.
+        Two kinds of pattern:
+        - a bare scheme ('https://', 'http://') is a generic fallback, used only
+          when no other pattern matches;
+        - any other pattern is a domain, matched against the URL's host (the host
+          itself or a subdomain of it), so 'youtu.be' wins over 'https://'
+          regardless of registration order, and a page that merely mentions the
+          domain in its path or query is not captured.
         """
         url_lower = url.lower()
-        # Sort by pattern length descending so specific patterns match first
+        host = _url_host(url_lower)
+        fallback: BaseExtractor | None = None
+        # Longest first: deterministic, most specific domain wins
         for pattern, extractor in sorted(
             self._by_url_pattern.items(), key=lambda item: len(item[0]), reverse=True
         ):
-            if pattern in url_lower:
+            if pattern.endswith("://"):
+                if fallback is None and url_lower.startswith(pattern):
+                    fallback = extractor
+            elif host == pattern or host.endswith("." + pattern):
                 return extractor
-        return None
+        return fallback
 
     def get(self, source: str) -> BaseExtractor | None:
         """Find an extractor for a file path or URL."""
-        if source.startswith(("http://", "https://")):
+        if source.lower().startswith(("http://", "https://")):
             return self.get_for_url(source) or self.get_for_file(source)
         return self.get_for_file(source)
 
