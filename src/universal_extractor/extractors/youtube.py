@@ -331,6 +331,18 @@ class YouTubeExtractor(BaseExtractor):
                 return segment
             raise ExtractionError(f"Cannot extract video ID from: {url}", source=url)
 
+        # Shorts / live: /shorts/<id>, /live/<id> on a YouTube host — the id is the
+        # path segment after the prefix (case kept, query ignored). A segment that
+        # is not a valid id falls through to the patterns below.
+        if parsed is not None and (host == "youtube.com" or host.endswith(".youtube.com")):
+            parts = parsed.path.lstrip("/").split("/")
+            if (
+                len(parts) >= 2
+                and parts[0] in ("shorts", "live")
+                and re.fullmatch(r"[a-zA-Z0-9_-]{11}", parts[1])
+            ):
+                return parts[1]
+
         patterns = [
             r"(?:v=|/v/|youtu\.be/)([a-zA-Z0-9_-]{11})",
             r"(?:embed/)([a-zA-Z0-9_-]{11})",

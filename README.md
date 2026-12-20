@@ -190,7 +190,7 @@ the commands above:
 - A whole folder in one command
 - Output as `.md`, `.txt` and `.json`; output to the screen (`-o -`); preview (`--dry-run`)
 
-In addition, 150 automated tests pass on Mac; the same tests run on Linux for Python 3.11,
+In addition, 174 automated tests pass on Mac; the same tests run on Linux for Python 3.11,
 3.12 and 3.13 on every change (see the Actions tab of the repository).
 
 ### Not tested yet — may work, no promise
@@ -210,7 +210,6 @@ In addition, 150 automated tests pass on Mac; the same tests run on Linux for Py
 
 - **Scanned PDFs and photos of documents are not read.** The program takes the text that
   is already inside a PDF; it does not recognise text in pictures (no OCR).
-- **YouTube Shorts links** (`youtube.com/shorts/…`) are not recognised yet.
 - **Old Office formats** `.doc`, `.xls`, `.ppt` are not supported. Open the file in Word /
   Excel / PowerPoint and save it as `.docx` / `.xlsx` / `.pptx` first.
 

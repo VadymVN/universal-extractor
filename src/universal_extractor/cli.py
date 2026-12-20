@@ -252,14 +252,17 @@ def run(args: argparse.Namespace) -> int:
     register_all(registry, config)
     router = InputRouter(registry)
 
+    # The writer is built only once we know output will be written: its
+    # constructor creates the output directory, and --dry-run must create nothing.
     writer = None
-    if not stdout_mode:
-        writer = OutputWriter(args.output, fmt=args.format)
 
     report = BatchReport()
 
-    # Stdin mode
+    # Stdin mode. The writer is built before stdin is read (as before), so a bad
+    # output path fails at once instead of after reading stdin to EOF.
     if stdin_mode:
+        if not stdout_mode:
+            writer = OutputWriter(args.output, fmt=args.format)
         try:
             result = _handle_stdin()
         except ExtractionError as e:
@@ -281,12 +284,16 @@ def run(args: argparse.Namespace) -> int:
     # Interactive mode if no input and stdin is a TTY
     if not source:
         source, output_dir = interactive_mode(config)
-        writer = OutputWriter(output_dir, fmt=args.format)
+        if not args.dry_run:
+            writer = OutputWriter(output_dir, fmt=args.format)
 
     # Dry run
     if args.dry_run:
         dry_run(source, registry)
         return 0
+
+    if writer is None and not stdout_mode:
+        writer = OutputWriter(args.output, fmt=args.format)
 
     # Check for playlist before classifying
     is_playlist = router.is_playlist(source)

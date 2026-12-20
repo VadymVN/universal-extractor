@@ -682,3 +682,47 @@ class TestShortLinkVideoId:
             registry.get("https://www.youtube.com./watch?v=jNQXAC9IVRw"), YouTubeExtractor
         )
         assert router.is_playlist("https://music.youtube.com./playlist?list=PLxxxxxxx")
+
+
+class TestShortsAndLiveVideoId:
+    """/shorts/<id> and /live/<id> on YouTube hosts: id from the path segment."""
+
+    @pytest.mark.parametrize("url", [
+        "https://youtube.com/shorts/jNQXAC9IVRw",
+        "https://www.youtube.com/shorts/jNQXAC9IVRw",
+        "https://m.youtube.com/shorts/jNQXAC9IVRw",
+        "https://youtube.com/shorts/jNQXAC9IVRw?feature=share",
+        "https://www.youtube.com/shorts/jNQXAC9IVRw?si=AbC123",
+        "https://www.youtube.com./shorts/jNQXAC9IVRw",
+        "https://youtube.com/live/jNQXAC9IVRw",
+        "https://www.youtube.com/live/jNQXAC9IVRw?si=abc",
+        "https://m.youtube.com/live/jNQXAC9IVRw",
+    ])
+    def test_path_id(self, url):
+        assert YouTubeExtractor()._extract_video_id(url) == "jNQXAC9IVRw"
+
+    @pytest.mark.parametrize("url", [
+        "https://www.youtube.com/shorts/",
+        "https://www.youtube.com/shorts/tooShort",
+        "https://www.youtube.com/live/",
+    ])
+    def test_missing_or_bad_id_raises(self, url):
+        with pytest.raises(ExtractionError, match="Cannot extract video ID"):
+            YouTubeExtractor()._extract_video_id(url)
+
+    def test_live_embed_still_parsed_by_old_patterns(self):
+        """Compatibility with main: a non-id segment after /live/ falls through."""
+        url = "https://www.youtube.com/live/embed/jNQXAC9IVRw"
+        assert YouTubeExtractor()._extract_video_id(url) == "jNQXAC9IVRw"
+
+    def test_shorts_route_to_youtube_extractor(self):
+        from universal_extractor.core.registry import ExtractorRegistry
+        from universal_extractor.extractors import register_all
+
+        registry = ExtractorRegistry()
+        register_all(registry)
+        for url in ("https://www.youtube.com/shorts/jNQXAC9IVRw",
+                    "https://m.youtube.com/shorts/jNQXAC9IVRw?feature=share"):
+            ext = registry.get(url)
+            assert isinstance(ext, YouTubeExtractor), url
+            assert ext._extract_video_id(url) == "jNQXAC9IVRw"
